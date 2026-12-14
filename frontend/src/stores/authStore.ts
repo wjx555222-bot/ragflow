@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import type { User } from '@/types';
 
 interface AuthState {
+  initialized: boolean;
   token: string | null;
   user: User | null;
   isAuthenticated: boolean;
@@ -11,6 +12,7 @@ interface AuthState {
 }
 
 export const useAuthStore = create<AuthState>((set) => ({
+  initialized: false,
   token: null,
   user: null,
   isAuthenticated: false,
@@ -28,6 +30,7 @@ export const useAuthStore = create<AuthState>((set) => ({
   },
 
   initialize: () => {
+    set({ initialized: true });
     const token = localStorage.getItem('token');
     const userStr = localStorage.getItem('user');
     if (token && userStr) {

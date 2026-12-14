@@ -1,6 +1,9 @@
+from app.core.index_lock import index_locked
+from app.core.storage import stored_file_path, remove_stored_file
 import os
 import uuid
 import asyncio
+from pathlib import Path
 from typing import List
 from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, BackgroundTasks
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,13 +18,13 @@ from app.models.document_chunk import DocumentChunk
 from app.models.knowledge_base import KnowledgeBase
 from app.schemas.document import DocumentResponse, DocumentListResponse, DocumentUploadResponse
 from app.services.document_service import process_document
-from app.services.vector_store import delete_collection, add_chunks
+from app.services.vector_store import delete_document_chunks
 
 logger = get_logger(__name__)
 router = APIRouter(tags=["documents"])
 
 ALLOWED_EXTENSIONS = {
-    "pdf", "docx", "doc", "txt", "md", "csv", "json", "xml",
+    "pdf", "docx", "txt", "md", "csv", "xlsx", "json", "xml",
 }
 
 
@@ -30,7 +33,8 @@ def get_file_type(filename: str) -> str:
     return ext
 
 
-@router.post("/{kb_id}/upload", response_model=DocumentUploadResponse, status_code=status.HTTP_201_CREATED)
+@router.post("/{kb_id}/upload", response_model=DocumentResponse, status_code=status.HTTP_201_CREATED, include_in_schema=False)
+@router.post("/{kb_id}/documents", response_model=DocumentResponse, status_code=status.HTTP_201_CREATED)
 async def upload_document(
     kb_id: str,
     file: UploadFile = File(...),
@@ -58,9 +62,9 @@ async def upload_document(
             detail=f"Unsupported file type: {file_type}. Allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}",
         )
 
-    content = await file.read()
-    file_size = len(content)
     max_size = settings.max_upload_size_mb * 1024 * 1024
+    content = await file.read(max_size + 1)
+    file_size = len(content)
     if file_size > max_size:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
@@ -68,32 +72,30 @@ async def upload_document(
         )
 
     os.makedirs(settings.upload_dir, exist_ok=True)
-    safe_filename = f"{uuid.uuid4()}_{file.filename}"
-    file_path = os.path.join(settings.upload_dir, safe_filename)
-    with open(file_path, "wb") as f:
-        f.write(content)
+    safe_filename = f"{uuid.uuid4()}.{file_type}"
+    file_path = stored_file_path(safe_filename)
+    await asyncio.to_thread(Path(file_path).write_bytes, content)
 
     doc = Document(
         knowledge_base_id=kb_id,
         filename=file.filename,
+        storage_key=safe_filename,
         file_type=file_type,
         file_size=file_size,
         status="processing",
     )
     db.add(doc)
-    await db.commit()
+    try:
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        await asyncio.to_thread(remove_stored_file, safe_filename)
+        raise
     await db.refresh(doc)
 
     background_tasks.add_task(_process_document_task, doc.id, file_path, file_type)
 
-    return DocumentUploadResponse(
-        id=doc.id,
-        filename=doc.filename,
-        file_type=file_type,
-        file_size=file_size,
-        status="processing",
-        message="Document uploaded, processing started",
-    )
+    return DocumentResponse.model_validate(doc)
 
 
 @router.post("/{kb_id}/batch-upload", status_code=status.HTTP_201_CREATED)
@@ -104,6 +106,8 @@ async def batch_upload_documents(
     current_user: User = Depends(get_current_user),
     background_tasks: BackgroundTasks = None,
 ):
+    if not files or len(files) > 20:
+        raise HTTPException(422, "每次最多上传 20 个文件")
     result = await db.execute(
         select(KnowledgeBase).where(
             KnowledgeBase.id == kb_id,
@@ -116,6 +120,7 @@ async def batch_upload_documents(
 
     uploaded = []
     errors = []
+    stored_keys = []
     max_size = settings.max_upload_size_mb * 1024 * 1024
 
     for file_upload in files:
@@ -127,32 +132,45 @@ async def batch_upload_documents(
             errors.append({"filename": file_upload.filename, "error": f"Unsupported type: {file_type}"})
             continue
 
-        content = await file_upload.read()
+        content = await file_upload.read(max_size + 1)
         if len(content) > max_size:
             errors.append({"filename": file_upload.filename, "error": f"Exceeds {settings.max_upload_size_mb}MB limit"})
             continue
 
         os.makedirs(settings.upload_dir, exist_ok=True)
-        safe_filename = f"{uuid.uuid4()}_{file_upload.filename}"
-        file_path_item = os.path.join(settings.upload_dir, safe_filename)
-        with open(file_path_item, "wb") as f:
-            f.write(content)
+        safe_filename = f"{uuid.uuid4()}.{file_type}"
+        file_path_item = stored_file_path(safe_filename)
+        await asyncio.to_thread(Path(file_path_item).write_bytes, content)
+        stored_keys.append(safe_filename)
 
         doc = Document(
             knowledge_base_id=kb_id,
             filename=file_upload.filename,
+            storage_key=safe_filename,
             file_type=file_type,
             file_size=len(content),
             status="processing",
         )
         db.add(doc)
-        await db.flush()
-        await db.refresh(doc)
+        try:
+            await db.flush()
+            await db.refresh(doc)
+        except Exception:
+            await db.rollback()
+            for storage_key in stored_keys:
+                await asyncio.to_thread(remove_stored_file, storage_key)
+            raise
 
         background_tasks.add_task(_process_document_task, doc.id, file_path_item, file_type)
         uploaded.append({"id": doc.id, "filename": file_upload.filename, "file_type": file_type, "status": "processing"})
 
-    await db.commit()
+    try:
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        for storage_key in stored_keys:
+            await asyncio.to_thread(remove_stored_file, storage_key)
+        raise
     return {"uploaded": uploaded, "errors": errors, "total": len(uploaded) + len(errors)}
 
 
@@ -162,7 +180,7 @@ async def _process_document_task(document_id: str, file_path: str, file_type: st
         await process_document(db, document_id, file_path, file_type)
 
 
-@router.get("/{kb_id}", response_model=DocumentListResponse)
+@router.get("/{kb_id}/documents", response_model=DocumentListResponse)
 async def list_documents(
     kb_id: str,
     db: AsyncSession = Depends(get_db),
@@ -190,7 +208,8 @@ async def list_documents(
     )
 
 
-@router.get("/{kb_id}/{doc_id}", response_model=DocumentResponse)
+@router.get("/{kb_id}/{doc_id}", response_model=DocumentResponse, include_in_schema=False)
+@router.get("/{kb_id}/documents/{doc_id}", response_model=DocumentResponse)
 async def get_document(
     kb_id: str,
     doc_id: str,
@@ -219,7 +238,9 @@ async def get_document(
     return DocumentResponse.model_validate(doc)
 
 
-@router.delete("/{kb_id}/{doc_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/{kb_id}/{doc_id}", status_code=status.HTTP_204_NO_CONTENT, include_in_schema=False)
+@router.delete("/{kb_id}/documents/{doc_id}", status_code=status.HTTP_204_NO_CONTENT)
+@index_locked("kb_id")
 async def delete_document(
     kb_id: str,
     doc_id: str,
@@ -245,58 +266,25 @@ async def delete_document(
     if not kb_result.scalar_one_or_none():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Knowledge base not found")
 
-    delete_collection(kb_id)
+    await asyncio.to_thread(delete_document_chunks, kb_id, doc_id)
+    storage_key = doc.storage_key
+    from app.models.document_chunk import DocumentChunk
+    from app.services.identifier_index import delete_chunk_identifiers
+    await delete_chunk_identifiers(db, select(DocumentChunk.id).where(DocumentChunk.document_id == doc_id))
     await db.delete(doc)
     await db.commit()
-
-    from app.models.document_chunk import DocumentChunk
-    chunk_result = await db.execute(
-        select(DocumentChunk).where(DocumentChunk.document_id == doc_id)
-    )
-    remaining_docs = await db.execute(
-        select(Document).where(
-            Document.knowledge_base_id == kb_id,
-            Document.id != doc_id,
-            Document.status == "ready",
-        )
-    )
-    all_docs = remaining_docs.scalars().all()
-    if all_docs:
-        for d in all_docs:
-            await _reindex_document(db, d)
-    await db.commit()
+    try:
+        still_used = await db.scalar(select(Document.id).where(
+            Document.storage_key == storage_key).limit(1)) if storage_key else None
+        if not still_used:
+            await asyncio.to_thread(remove_stored_file, storage_key)
+    except Exception:
+        logger.exception("Could not remove deleted document upload: %s", doc_id)
 
 
-async def _reindex_document(db: AsyncSession, doc: Document):
-    from app.services.document_service import create_embeddings
-    chunk_result = await db.execute(
-        select(DocumentChunk)
-        .where(DocumentChunk.document_id == doc.id)
-        .order_by(DocumentChunk.chunk_index)
-    )
-    chunks = chunk_result.scalars().all()
-    if not chunks:
-        return
-    texts = [c.content for c in chunks]
-    embeddings = await create_embeddings(texts)
-    chunk_ids = [c.id for c in chunks]
-    metadatas = []
-    for c in chunks:
-        metadatas.append({
-            "document_id": doc.id,
-            "filename": doc.filename,
-            "chunk_index": c.chunk_index,
-        })
-    add_chunks(
-        kb_id=doc.knowledge_base_id,
-        chunk_ids=chunk_ids,
-        texts=texts,
-        embeddings=embeddings,
-        metadatas=metadatas,
-    )
-
-
-@router.post("/{kb_id}/{doc_id}/reprocess", response_model=DocumentResponse)
+@router.post("/{kb_id}/{doc_id}/reprocess", response_model=DocumentResponse, include_in_schema=False)
+@router.post("/{kb_id}/documents/{doc_id}/reprocess", response_model=DocumentResponse)
+@index_locked("kb_id")
 async def reprocess_document(
     kb_id: str,
     doc_id: str,
@@ -323,28 +311,17 @@ async def reprocess_document(
     if not kb_result.scalar_one_or_none():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Knowledge base not found")
 
+    file_path = stored_file_path(doc.storage_key)
+    if doc.status == 'superseded':
+        raise HTTPException(409,'此资料为历史版本，请先通过版本切换明确恢复，不能重新解析后自动生效。')
+    if not os.path.isfile(file_path):
+        raise HTTPException(409, "Original file is missing; upload this document again")
+
     from sqlalchemy import update
     await db.execute(
-        update(Document).where(Document.id == doc_id).values(status="processing", chunks_count=0)
+        update(Document).where(Document.id == doc_id).values(status="processing")
     )
     await db.commit()
-
-    chunk_result = await db.execute(
-        select(DocumentChunk).where(DocumentChunk.document_id == doc_id)
-    )
-    old_chunks = chunk_result.scalars().all()
-    for chunk in old_chunks:
-        await db.delete(chunk)
-    await db.commit()
-
-    safe_filename = f"{doc.id}_{doc.filename}"
-    file_path = os.path.join(settings.upload_dir, safe_filename)
-    if not os.path.exists(file_path):
-        file_path = os.path.join(settings.upload_dir, f"{uuid.uuid4()}_{doc.filename}")
-        for fname in os.listdir(settings.upload_dir):
-            if fname.endswith(f"_{doc.filename}"):
-                file_path = os.path.join(settings.upload_dir, fname)
-                break
 
     background_tasks.add_task(_process_document_task, doc.id, file_path, doc.file_type)
 

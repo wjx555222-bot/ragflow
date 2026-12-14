@@ -1,3 +1,4 @@
+import EvidenceWorkbench from '@/components/EvidenceWorkbench';
 import { useEffect, useState, useRef, useMemo } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import {
@@ -45,6 +46,7 @@ const fileTypeColor = (type: string) => {
 };
 
 const statusConfig = {
+  superseded:{icon:Clock,color:'bg-gray-100 text-gray-500',label:'历史版本（不参与检索）'},
   processing: {
     icon: Clock,
     color: 'bg-yellow-100 dark:bg-yellow-900/30 text-yellow-700 dark:text-yellow-300',
@@ -220,7 +222,7 @@ export default function KnowledgeBaseDocumentsPage() {
             {kb ? `${kb.name} · 文档管理` : '文档管理'}
           </h1>
           <p className="text-sm text-gray-500 dark:text-gray-400">
-            上传和管理知识库文档，支持 PDF、Word、TXT 等多种格式
+            上传和管理知识库文档，支持 PDF、DOCX、TXT 等格式
           </p>
         </div>
       </div>
@@ -241,7 +243,7 @@ export default function KnowledgeBaseDocumentsPage() {
           className="hidden"
           onChange={handleUpload}
           multiple
-          accept=".pdf,.doc,.docx,.txt,.md,.csv,.xlsx,.xls,.ppt,.pptx"
+          accept=".pdf,.docx,.txt,.md,.csv,.json,.xml"
         />
         {uploading ? (
           <Loader2 className="w-10 h-10 text-primary-500 animate-spin mx-auto mb-3" />
@@ -252,10 +254,11 @@ export default function KnowledgeBaseDocumentsPage() {
           {uploading ? '上传中...' : '拖拽文件到此处，或点击批量上传'}
         </p>
         <p className="text-xs text-gray-400 dark:text-gray-500 mt-1">
-          支持 PDF、Word、TXT、Markdown、CSV、Excel 等格式
+          支持 PDF、DOCX、TXT、Markdown、CSV、JSON、XML；旧版 DOC 请先转为 DOCX
         </p>
       </div>
 
+      {id && <EvidenceWorkbench key={id} kbId={id} documents={documents} onChange={()=>void fetchData()} />}
       <div className="flex flex-col sm:flex-row gap-4 mb-4">
         <div className="flex gap-1 bg-gray-100 dark:bg-gray-800 rounded-2xl p-1">
           {filters.map((f) => (
@@ -362,6 +365,7 @@ export default function KnowledgeBaseDocumentsPage() {
                       <StatusIcon className="w-3.5 h-3.5" />
                       {status.label}
                     </span>
+                    {doc.extraction_state === 'partial' && <p className="text-xs text-amber-600">提取结果需复核：{doc.extraction_warnings?.join('；')}</p>}
                     {doc.status === 'error' && doc.error_message && (
                       <p className="text-xs text-red-500 mt-1 line-clamp-2">{doc.error_message}</p>
                     )}

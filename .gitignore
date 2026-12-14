@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+*.db
+.chroma/
+backend/chroma_data/
+uploads/
+.env
+frontend/.env.local
+.venv/
+venv/
+
+# Node
+node_modules/
+frontend/dist/
+*.tsbuildinfo
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Docker
+.docker/
+
+# Local security and migration artifacts
+*.backup
+*.bak
+*.db-*

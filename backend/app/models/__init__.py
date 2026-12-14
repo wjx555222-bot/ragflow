@@ -4,5 +4,6 @@ from app.models.document import Document
 from app.models.document_chunk import DocumentChunk
 from app.models.conversation import Conversation, Message
 from app.models.feedback import Feedback
+from app.models.knowledge_access_token import KnowledgeAccessToken
 
-__all__ = ["User", "KnowledgeBase", "Document", "DocumentChunk", "Conversation", "Message", "Feedback"]
+__all__ = ["User", "KnowledgeBase", "Document", "DocumentChunk", "Conversation", "Message", "Feedback", "KnowledgeAccessToken"]

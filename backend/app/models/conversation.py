@@ -40,3 +40,12 @@ class Message(Base):
     feedbacks: Mapped[list["Feedback"]] = relationship(
         "Feedback", back_populates="message", cascade="all, delete-orphan"
     )
+
+
+from sqlalchemy import select
+from sqlalchemy.orm import column_property
+
+Conversation.message_count = column_property(
+    select(func.count(Message.id)).where(Message.conversation_id == Conversation.id)
+    .correlate_except(Message).scalar_subquery()
+)

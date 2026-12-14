@@ -22,3 +22,19 @@ class KnowledgeBase(Base):
     conversations: Mapped[list["Conversation"]] = relationship(
         "Conversation", back_populates="knowledge_base", cascade="all, delete-orphan"
     )
+
+
+from sqlalchemy import select
+from sqlalchemy.orm import column_property
+from app.models.document import Document
+from app.models.document_chunk import DocumentChunk
+
+KnowledgeBase.document_count = column_property(
+    select(func.count(Document.id)).where(Document.knowledge_base_id == KnowledgeBase.id)
+    .correlate_except(Document).scalar_subquery()
+)
+KnowledgeBase.chunk_count = column_property(
+    select(func.count(DocumentChunk.id)).join(Document, DocumentChunk.document_id == Document.id)
+    .where(Document.knowledge_base_id == KnowledgeBase.id)
+    .correlate_except(Document, DocumentChunk).scalar_subquery()
+)

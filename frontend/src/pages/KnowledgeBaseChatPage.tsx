@@ -1,4 +1,7 @@
+import SourceAudit from '@/components/SourceAudit';
+import { consumeEvents } from '@/api/stream';
 import { useEffect, useState, useRef, useCallback } from 'react';
+import { BoundConnectionSelect } from '../components/ModelConnections';
 import { useParams, useNavigate } from 'react-router-dom';
 import {
   Send,
@@ -24,6 +27,9 @@ import {
   Download,
 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
+import { sourceLocation } from '@/utils/sourceLocation';
+import { citationNumbers, invalidCitationNumbers } from '@/utils/citations';
+import { remarkCitationLinks } from '@/utils/citationLinks';
 import {
   knowledgeBaseApi,
   conversationApi,
@@ -43,12 +49,14 @@ export default function KnowledgeBaseChatPage() {
   const addToast = useToastStore((s) => s.addToast);
 
   const [kb, setKb] = useState<KnowledgeBase | null>(null);
-  const [stats, setStats] = useState<StatsResponse | null>(null);
+  const [stats, setStats] = useState<Pick<StatsResponse, 'document_count' | 'chunk_count' | 'conversation_count'> | null>(null);
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeConvId, setActiveConvId] = useState<string | null>(convId || null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState('');
   const [streaming, setStreaming] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [connectionBusy, setConnectionBusy] = useState(true);
   const [streamContent, setStreamContent] = useState('');
   const [streamSources, setStreamSources] = useState<SourceChunk[]>([]);
   const [loading, setLoading] = useState(true);
@@ -56,6 +64,8 @@ export default function KnowledgeBaseChatPage() {
   const [editTitle, setEditTitle] = useState('');
   const [feedbackMap, setFeedbackMap] = useState<Record<string, string>>({});
 
+  const requestRef = useRef<AbortController | null>(null);
+  useEffect(() => () => requestRef.current?.abort(), []);
   const chatEndRef = useRef<HTMLDivElement>(null);
   const messagesContainerRef = useRef<HTMLDivElement>(null);
 
@@ -102,7 +112,7 @@ export default function KnowledgeBaseChatPage() {
   }, [messages, streamContent, scrollToBottom]);
 
   const handleCreateConv = async () => {
-    if (!id) return;
+    if (!id || streaming) return;
     try {
       const res = await conversationApi.create(id);
       setConversations((prev) => [res.data, ...prev]);
@@ -114,7 +124,7 @@ export default function KnowledgeBaseChatPage() {
   };
 
   const handleDeleteConv = async (convIdToDelete: string) => {
-    if (!id || !window.confirm('确定要删除这个对话吗？')) return;
+    if (!id || streaming || !window.confirm('确定要删除这个对话吗？')) return;
     try {
       await conversationApi.delete(id, convIdToDelete);
       setConversations((prev) => prev.filter((c) => c.id !== convIdToDelete));
@@ -134,25 +144,25 @@ export default function KnowledgeBaseChatPage() {
   };
 
   const confirmRename = async () => {
-    if (!id || !editingConvId || !editTitle.trim()) {
+    if (!editingConvId || !editTitle.trim()) return;
+    try {
+      const result = await conversationApi.rename(editingConvId, editTitle.trim());
+      setConversations(prev => prev.map(c => c.id === editingConvId ? result.data : c));
       setEditingConvId(null);
-      return;
+    } catch (err) {
+      addToast('error', err instanceof Error ? err.message : '重命名失败');
     }
-    setConversations((prev) =>
-      prev.map((c) =>
-        c.id === editingConvId ? { ...c, title: editTitle.trim() } : c
-      )
-    );
-    setEditingConvId(null);
   };
 
   const handleSend = async () => {
-    if (!id || !activeConvId || !input.trim() || streaming) return;
+    if (!id || !activeConvId || !input.trim() || streaming || connectionBusy) return;
     const userMessage = input.trim();
     setInput('');
     setStreamContent('');
     setStreamSources([]);
     setStreaming(true);
+    const controller = new AbortController();
+    requestRef.current = controller;
 
     const userMsg: Message = {
       id: crypto.randomUUID(),
@@ -164,75 +174,24 @@ export default function KnowledgeBaseChatPage() {
     setMessages((prev) => [...prev, userMsg]);
 
     try {
-      const response = await conversationApi.chat(id, activeConvId, userMessage);
-      if (!response.ok) {
-        const errData = await response.json().catch(() => null);
-        throw new Error(errData?.detail || '请求失败');
-      }
-
-      const reader = response.body?.getReader();
-      if (!reader) throw new Error('无法读取响应');
-
-      const decoder = new TextDecoder();
-      let buffer = '';
-      let fullContent = '';
-      let sources: SourceChunk[] = [];
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || '';
-
-        for (const line of lines) {
-          if (!line.trim() || !line.startsWith('data: ')) continue;
-          try {
-            const data = JSON.parse(line.slice(6));
-            if (data.type === 'token' && data.content) {
-              fullContent += data.content;
-              setStreamContent(fullContent);
-            } else if (data.type === 'source' && data.sources) {
-              sources = data.sources;
-              setStreamSources(sources);
-            } else if (data.type === 'tool_call') {
-              fullContent += `\n\n> 🔧 调用工具：**${data.tool_name}**\n`;
-              if (data.tool_output) {
-                fullContent += `\n> 结果：${data.tool_output}\n`;
-              }
-              setStreamContent(fullContent);
-            } else if (data.type === 'error') {
-              throw new Error(data.error || '对话出错');
-            }
-          } catch (err) {
-            if (err instanceof SyntaxError) continue;
-            throw err;
-          }
-        }
-      }
-
-      const assistantMsg: Message = {
-        id: crypto.randomUUID(),
-        conversation_id: activeConvId,
-        role: 'assistant',
-        content: fullContent,
-        sources: sources.length > 0 ? sources : undefined,
-        created_at: new Date().toISOString(),
-      };
-      setMessages((prev) => [...prev, assistantMsg]);
+      const response = await conversationApi.chat(id, activeConvId, userMessage, controller.signal);
+      await consumeEvents(response, event => {
+        if (event.type === 'text') setStreamContent(prev => prev + event.content);
+        if (event.type === 'done') setStreamSources(event.sources || []);
+      });
+      const [history, list] = await Promise.all([
+        conversationApi.getMessages(id, activeConvId), conversationApi.list(id),
+      ]);
+      setMessages(history.data);
+      setConversations(list.data);
       setStreamContent('');
       setStreamSources([]);
 
-      setConversations((prev) =>
-        prev.map((c) =>
-          c.id === activeConvId
-            ? { ...c, message_count: c.message_count + 2 }
-            : c
-        )
-      );
     } catch (err) {
-      addToast('error', err instanceof Error ? err.message : '发送失败');
+      if (!controller.signal.aborted) addToast('error', err instanceof Error ? err.message : '发送失败');
     } finally {
+      setStreamContent('');
+      setStreamSources([]);
       setStreaming(false);
     }
   };
@@ -241,6 +200,21 @@ export default function KnowledgeBaseChatPage() {
     navigator.clipboard.writeText(content).then(() => {
       addToast('success', '已复制到剪贴板');
     });
+  };
+
+  const exportReport = async () => {
+    if (!activeConvId || streaming || exporting) return;
+    const reportId = activeConvId;
+    setExporting(true);
+    try {
+      const { data } = await conversationApi.exportReport(reportId);
+      const url = URL.createObjectURL(new Blob([data.export_text], { type: 'text/markdown;charset=utf-8' }));
+      const link = document.createElement('a');
+      link.href = url; link.download = `knowledge-report-${reportId}.md`; link.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (error) {
+      addToast('error', error instanceof Error ? error.message : '导出失败');
+    } finally { setExporting(false); }
   };
 
   const handleFeedback = async (msg: Message, rating: string) => {
@@ -301,6 +275,7 @@ export default function KnowledgeBaseChatPage() {
             <div
               key={conv.id}
               onClick={() => {
+                if (streaming) return;
                 setActiveConvId(conv.id);
                 navigate(`/knowledge-bases/${id}/chat/${conv.id}`, { replace: true });
               }}
@@ -396,6 +371,14 @@ export default function KnowledgeBaseChatPage() {
       <div className="flex-1 flex flex-col bg-gray-50 dark:bg-gray-950 min-w-0">
         {activeConvId ? (
           <>
+                <BoundConnectionSelect key={activeConvId} scope="conversation" resourceId={activeConvId} disabled={streaming} onBusyChange={setConnectionBusy} />
+            <div className="flex items-center justify-between gap-3 border-b border-gray-200 dark:border-gray-800 px-6 py-2">
+              <p className="text-xs text-gray-500">导出包含回答、检索原文片段、文档位置及引用编号检查。</p>
+              <button type="button" onClick={() => void exportReport()} disabled={streaming || exporting || messages.length === 0}
+                className="flex shrink-0 items-center gap-1 text-sm text-primary-600 dark:text-primary-400 disabled:opacity-40">
+                <Download className="h-4 w-4" />{exporting ? '导出中…' : '导出核查报告'}
+              </button>
+            </div>
             <div
               ref={messagesContainerRef}
               className="flex-1 overflow-y-auto scrollbar-thin p-6"
@@ -448,7 +431,7 @@ export default function KnowledgeBaseChatPage() {
                             : 'text-gray-800 dark:text-gray-200'
                         }`}
                       >
-                        <ReactMarkdown>{msg.content}</ReactMarkdown>
+                        <ReactMarkdown remarkPlugins={msg.role === 'assistant' ? [[remarkCitationLinks, { sourceCount: msg.sources?.length ?? 0, prefix: `source-${msg.id}` }]] : []}>{msg.content}</ReactMarkdown>
                       </div>
 
                       {msg.sources && msg.sources.length > 0 && (
@@ -456,33 +439,35 @@ export default function KnowledgeBaseChatPage() {
                           <div className="flex items-center gap-2 mb-3">
                             <BookOpen className="w-4 h-4 text-primary-500" />
                             <span className="text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wider">
-                              引用来源 ({msg.sources.length})
+                              检索到的原文片段 ({msg.sources.length})
                             </span>
                           </div>
+                          <p className="text-[11px] text-gray-400 mb-2">点击回答中的编号可跳到对应原文。已引用仅表示标注了编号，不代表原文支持该结论；请逐项核对。</p>
+                          {invalidCitationNumbers(msg.content, msg.sources.length).length > 0 && <p className="text-[11px] text-amber-700 dark:text-amber-300 mb-2">回答引用了未检索到的编号：{invalidCitationNumbers(msg.content, msg.sources.length).map(number => `[${number}]`).join('、')}。请以原文为准。</p>}
+                          {citationNumbers(msg.content).length === 0 && <p className="text-[11px] text-amber-700 dark:text-amber-300 mb-2">本回答未标注来源编号，请核对下方资料是否支持其中的说法。</p>}
                           <div className="space-y-2">
                             {msg.sources.map((source, i) => (
                               <div
                                 key={i}
-                                className="relative group bg-gray-50 dark:bg-gray-750 rounded-xl p-3 border border-blue-200 dark:border-purple-800 hover:border-blue-400 dark:hover:border-purple-500 hover:shadow-sm transition-all"
+                                id={`source-${msg.id}-${i + 1}`}
+                                className="relative group scroll-mt-24 target:ring-2 target:ring-primary-400 bg-gray-50 dark:bg-gray-750 rounded-xl p-3 border border-blue-200 dark:border-purple-800 hover:border-blue-400 dark:hover:border-purple-500 hover:shadow-sm transition-all"
                               >
                                 <div className="flex items-start justify-between mb-1">
                                   <div className="flex items-center gap-1.5">
+                                    <span className="text-[10px] text-gray-500">{citationNumbers(msg.content).includes(i + 1) ? '已引用' : '仅检索到'}</span>
                                     <span className="inline-flex items-center justify-center w-5 h-5 rounded-lg bg-primary-100 dark:bg-primary-900/40 text-primary-700 dark:text-primary-400 text-[10px] font-bold flex-shrink-0">
                                       {i + 1}
                                     </span>
                                     <span className="text-xs font-medium text-gray-700 dark:text-gray-300">
-                                      {source.document_name}
+                                      {source.document_name}{sourceLocation(source)}
                                     </span>
                                   </div>
-                                  <span className="text-[10px] text-gray-400 dark:text-gray-500 ml-2">
-                                    得分：{source.score.toFixed(2)}
-                                  </span>
                                 </div>
-                                <p className="text-xs text-gray-500 dark:text-gray-400 leading-relaxed">
-                                  {source.content.length > 150
-                                    ? source.content.slice(0, 150) + '...'
-                                    : source.content}
-                                </p>
+                                {id && <SourceAudit source={source} kbId={id} />}
+                                <details className="text-xs text-gray-500 dark:text-gray-400 leading-relaxed">
+                                  <summary className="cursor-pointer">{source.content.length > 150 ? source.content.slice(0, 150) + '… 展开原文' : source.content}</summary>
+                                  <p className="mt-2 whitespace-pre-wrap break-words">{source.content}</p>
+                                </details>
                               </div>
                             ))}
                           </div>
@@ -539,7 +524,7 @@ export default function KnowledgeBaseChatPage() {
                     </div>
                     <div className="max-w-[80%] rounded-2xl px-5 py-4 bg-white dark:bg-gray-800 shadow-sm border border-gray-100 dark:border-gray-750">
                       <div className="prose prose-sm dark:prose-invert max-w-none text-gray-800 dark:text-gray-200">
-                        <ReactMarkdown>{streamContent}</ReactMarkdown>
+                        <ReactMarkdown remarkPlugins={[[remarkCitationLinks, { sourceCount: streamSources.length, prefix: 'live-source' }]]}>{streamContent}</ReactMarkdown>
                       </div>
                       <span className="inline-flex items-center gap-1 mt-2">
                         <span className="w-2 h-2 bg-primary-500 rounded-full animate-pulse" />
@@ -551,26 +536,29 @@ export default function KnowledgeBaseChatPage() {
                           <div className="flex items-center gap-2 mb-3">
                             <BookOpen className="w-4 h-4 text-primary-500" />
                             <span className="text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wider">
-                              引用来源 ({streamSources.length})
+                              检索到的原文片段 ({streamSources.length})
                             </span>
                           </div>
+                          <p className="text-[11px] text-gray-400 mb-2">点击回答中的编号可跳到对应原文。已引用仅表示标注了编号，不代表原文支持该结论；请逐项核对。</p>
+                          {invalidCitationNumbers(streamContent, streamSources.length).length > 0 && <p className="text-[11px] text-amber-700 dark:text-amber-300 mb-2">回答引用了未检索到的编号：{invalidCitationNumbers(streamContent, streamSources.length).map(number => `[${number}]`).join('、')}。请以原文为准。</p>}
+                          {citationNumbers(streamContent).length === 0 && <p className="text-[11px] text-amber-700 dark:text-amber-300 mb-2">本回答未标注来源编号，请核对下方资料是否支持其中的说法。</p>}
                           <div className="space-y-2">
                             {streamSources.map((source, i) => (
                               <div
                                 key={i}
-                                className="bg-gray-50 dark:bg-gray-750 rounded-xl p-3 border border-blue-200 dark:border-purple-800 hover:border-blue-400 dark:hover:border-purple-500 hover:shadow-sm transition-all"
+                                id={`live-source-${i + 1}`}
+                                className="scroll-mt-24 target:ring-2 target:ring-primary-400 bg-gray-50 dark:bg-gray-750 rounded-xl p-3 border border-blue-200 dark:border-purple-800 hover:border-blue-400 dark:hover:border-purple-500 hover:shadow-sm transition-all"
                               >
                                 <div className="flex items-center gap-1.5 mb-1">
+                                  <span className="text-[10px] text-gray-500">{citationNumbers(streamContent).includes(i + 1) ? '已引用' : '仅检索到'}</span>
                                   <span className="inline-flex items-center justify-center w-5 h-5 rounded-lg bg-primary-100 dark:bg-primary-900/40 text-primary-700 dark:text-primary-400 text-[10px] font-bold">
                                     {i + 1}
                                   </span>
                                   <span className="text-xs font-medium text-gray-700 dark:text-gray-300">
-                                    {source.document_name}
-                                  </span>
-                                  <span className="text-[10px] text-gray-400 dark:text-gray-500 ml-auto">
-                                    得分：{source.score.toFixed(2)}
+                                    {source.document_name}{sourceLocation(source)}
                                   </span>
                                 </div>
+                                {id && <SourceAudit source={source} kbId={id} />}
                                 <p className="text-xs text-gray-500 dark:text-gray-400">
                                   {source.content.length > 150
                                     ? source.content.slice(0, 150) + '...'
@@ -596,6 +584,7 @@ export default function KnowledgeBaseChatPage() {
                   rows={2}
                   placeholder="输入您的问题... (Shift+Enter 换行, Enter 发送)"
                   value={input}
+                  maxLength={1000}
                   onChange={(e) => setInput(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' && !e.shiftKey) {
@@ -607,7 +596,7 @@ export default function KnowledgeBaseChatPage() {
                 />
                 <button
                   onClick={handleSend}
-                  disabled={!input.trim() || streaming}
+                  disabled={!input.trim() || streaming || connectionBusy}
                   className="btn-primary self-end p-2.5"
                 >
                   {streaming ? (

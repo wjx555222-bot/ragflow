@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Literal
 from pydantic import BaseModel, Field
 
 
@@ -13,6 +14,8 @@ class KBUpdate(BaseModel):
 
 
 class KBResponse(BaseModel):
+    document_count: int
+    chunk_count: int
     id: str
     user_id: str
     name: str
@@ -29,6 +32,7 @@ class KBListResponse(BaseModel):
 
 
 class KBStatsResponse(BaseModel):
+    conversation_count: int
     id: str
     name: str
     document_count: int
@@ -56,3 +60,17 @@ class ChunkPreviewItem(BaseModel):
 class ChunkPreviewResponse(BaseModel):
     chunks: list[ChunkPreviewItem]
     total: int
+
+
+class SearchPreviewRequest(BaseModel):
+    query: str = Field(min_length=1, max_length=1000, pattern=r"\S")
+    top_k: int = Field(default=5, ge=1, le=10)
+
+
+class IndexHealthResponse(BaseModel):
+    ready_chunks: int = Field(ge=0)
+    vectors: int = Field(ge=0)
+    processing_documents: int = Field(ge=0)
+    status: Literal['processing', 'counts_match', 'counts_mismatch']
+    checked_at: datetime
+    scope: Literal['count_comparison_not_content_or_answer_validation']

@@ -24,11 +24,9 @@ class LoggingMiddleware(BaseHTTPMiddleware):
 
 
 async def validation_error_handler(request: Request, exc: Exception):
-    logger.warning("Validation error: %s", str(exc))
-    return JSONResponse(
-        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-        content={"detail": str(exc)},
-    )
+    # Never return or log raw input: validation payloads can contain API keys.
+    return JSONResponse(status_code=422, content={"detail": "输入格式有误，请检查必填字段和长度。",
+        "errors": [{"field": ".".join(map(str, e["loc"])), "message": e["msg"]} for e in exc.errors()]})
 
 
 async def global_exception_handler(request: Request, exc: Exception):

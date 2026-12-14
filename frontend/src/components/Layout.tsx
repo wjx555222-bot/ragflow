@@ -51,6 +51,7 @@ function Layout() {
   };
 
   const navItems = [
+    { path: '/model-connections', icon: User, label: '模型连接' },
     {
       path: '/',
       icon: LayoutDashboard,

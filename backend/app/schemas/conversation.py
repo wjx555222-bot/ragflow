@@ -1,12 +1,20 @@
 from datetime import datetime
+from typing import Literal
 from pydantic import BaseModel, Field
 
 
 class SourceChunk(BaseModel):
     chunk_id: str
+    document_id: str | None = None
     document_name: str
     content: str
     score: float
+    page_number: int | None = None
+    sheet_name: str | None = None
+    row_start: int | None = None
+    row_end: int | None = None
+    matched_identifiers: list[str] = Field(default_factory=list)
+    retrieval_method: Literal['semantic', 'identifier', 'keyword', 'hybrid'] = 'semantic'
 
 
 class ConversationCreate(BaseModel):
@@ -15,7 +23,12 @@ class ConversationCreate(BaseModel):
     first_message: str | None = None
 
 
+class ConversationUpdate(BaseModel):
+    title: str = Field(min_length=1, max_length=500)
+
+
 class ConversationResponse(BaseModel):
+    message_count: int
     id: str
     user_id: str
     knowledge_base_id: str
@@ -32,7 +45,7 @@ class ConversationListResponse(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    query: str
+    query: str = Field(min_length=1, max_length=1000, pattern=r"\S")
     stream: bool = True
 
 
@@ -42,6 +55,7 @@ class ChatStreamChunk(BaseModel):
     sources: list[SourceChunk] = Field(default_factory=list)
     conversation_id: str = ""
     conversation_title: str = ""
+    citation_check: dict | None = None
 
 
 class MessageResponse(BaseModel):
@@ -50,6 +64,7 @@ class MessageResponse(BaseModel):
     role: str
     content: str
     sources: str
+    citation_check: dict | None = None
     created_at: datetime
 
     model_config = {"from_attributes": True}

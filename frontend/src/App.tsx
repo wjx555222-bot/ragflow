@@ -1,3 +1,4 @@
+import ModelConnectionsPage from './components/ModelConnections';
 import { useEffect } from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { useAuthStore } from '@/stores/authStore';
@@ -12,7 +13,8 @@ import KnowledgeBaseDocumentsPage from '@/pages/KnowledgeBaseDocumentsPage';
 import KnowledgeBaseChatPage from '@/pages/KnowledgeBaseChatPage';
 
 function ProtectedRoute({ children }: { children: React.ReactNode }) {
-  const { isAuthenticated } = useAuthStore();
+  const { isAuthenticated, initialized } = useAuthStore();
+  if (!initialized) return <div role="status">加载中...</div>;
   if (!isAuthenticated) {
     return <Navigate to="/login" replace />;
   }
@@ -20,7 +22,8 @@ function ProtectedRoute({ children }: { children: React.ReactNode }) {
 }
 
 function PublicRoute({ children }: { children: React.ReactNode }) {
-  const { isAuthenticated } = useAuthStore();
+  const { isAuthenticated, initialized } = useAuthStore();
+  if (!initialized) return <div role="status">加载中...</div>;
   if (isAuthenticated) {
     return <Navigate to="/" replace />;
   }
@@ -61,6 +64,7 @@ export default function App() {
           }
         >
           <Route path="/" element={<Dashboard />} />
+          <Route path="/model-connections" element={<ModelConnectionsPage />} />
           <Route path="/knowledge-bases" element={<KnowledgeBasesPage />} />
           <Route path="/knowledge-bases/:id" element={<KnowledgeBaseDetailPage />} />
           <Route

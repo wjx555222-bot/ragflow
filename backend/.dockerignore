@@ -1,0 +1,9 @@
+.env
+*.db
+*.db-*
+*.backup
+__pycache__
+.venv
+uploads
+chroma_data
+model_cache

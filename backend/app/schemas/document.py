@@ -1,8 +1,10 @@
 from datetime import datetime
-from pydantic import BaseModel
+from pydantic import BaseModel,Field
 
 
 class DocumentResponse(BaseModel):
+    extraction_state: str = 'unknown'
+    extraction_warnings: list[str] = Field(default_factory=list)
     id: str
     knowledge_base_id: str
     filename: str

@@ -1,4 +1,8 @@
+import { consumeEvents } from '@/api/stream';
 import { useEffect, useState, useRef, useCallback } from 'react';
+import { BoundConnectionSelect } from '../components/ModelConnections';
+import KnowledgeAccessTokens from '../components/KnowledgeAccessTokens';
+import RetrievalPreview from '../components/RetrievalPreview';
 import { useParams, useNavigate } from 'react-router-dom';
 import {
   FileText,
@@ -31,6 +35,8 @@ import {
   Grid3X3,
 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
+import { sourceLocation } from '@/utils/sourceLocation';
+import { citationNumbers, invalidCitationNumbers } from '@/utils/citations';
 import { knowledgeBaseApi, documentApi, conversationApi } from '@/api/client';
 import type {
   KnowledgeBase,
@@ -62,6 +68,7 @@ const fileTypeColor = (type: string) => {
 };
 
 const statusConfig = {
+  superseded:{icon:Clock,color:'bg-gray-100 text-gray-500',label:'历史版本（不参与检索）'},
   processing: {
     icon: Clock,
     color: 'bg-yellow-100 dark:bg-yellow-900/30 text-yellow-700 dark:text-yellow-300',
@@ -103,6 +110,7 @@ export default function KnowledgeBaseDetailPage() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState('');
   const [streaming, setStreaming] = useState(false);
+  const [connectionBusy, setConnectionBusy] = useState(true);
   const [streamContent, setStreamContent] = useState('');
   const [streamSources, setStreamSources] = useState<SourceChunk[]>([]);
 
@@ -119,6 +127,8 @@ export default function KnowledgeBaseDetailPage() {
   const [chunksTotal, setChunksTotal] = useState(0);
   const [cloning, setCloning] = useState(false);
   const [rebuilding, setRebuilding] = useState(false);
+  const requestRef = useRef<AbortController | null>(null);
+  useEffect(() => () => requestRef.current?.abort(), [id]);
 
   const chatEndRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -180,6 +190,20 @@ export default function KnowledgeBaseDetailPage() {
     scrollToBottom();
   }, [messages, streamContent, scrollToBottom]);
 
+  useEffect(() => {
+    if (!id || !documents.some(doc => doc.status === 'processing')) return;
+    let active = true;
+    const timer = window.setTimeout(async () => {
+      try {
+        const [docRes, kbRes] = await Promise.all([documentApi.listByKB(id), knowledgeBaseApi.get(id)]);
+        if (active) { setDocuments(docRes.data || []); setKb(kbRes.data); }
+      } catch {
+        if (active) addToast('error', '文档状态刷新失败，请刷新页面重试');
+      }
+    }, 1500);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [id, documents, addToast]);
+
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file || !id) return;
@@ -239,7 +263,7 @@ export default function KnowledgeBaseDetailPage() {
   };
 
   const handleCreateConv = async () => {
-    if (!id) return;
+    if (!id || streaming) return;
     try {
       const res = await conversationApi.create(id, '新对话');
       setConversations((prev) => [res.data, ...prev]);
@@ -251,7 +275,7 @@ export default function KnowledgeBaseDetailPage() {
   };
 
   const handleDeleteConv = async (convId: string) => {
-    if (!id || !window.confirm('确定要删除这个对话吗？')) return;
+    if (!id || streaming || !window.confirm('确定要删除这个对话吗？')) return;
     try {
       await conversationApi.delete(id, convId);
       setConversations((prev) => prev.filter((c) => c.id !== convId));
@@ -266,12 +290,14 @@ export default function KnowledgeBaseDetailPage() {
   };
 
   const handleSend = async () => {
-    if (!id || !activeConvId || !input.trim() || streaming) return;
+    if (!id || !activeConvId || !input.trim() || streaming || connectionBusy) return;
     const userMessage = input.trim();
     setInput('');
     setStreamContent('');
     setStreamSources([]);
     setStreaming(true);
+    const controller = new AbortController();
+    requestRef.current = controller;
 
     const userMsg: Message = {
       id: crypto.randomUUID(),
@@ -283,59 +309,34 @@ export default function KnowledgeBaseDetailPage() {
     setMessages((prev) => [...prev, userMsg]);
 
     try {
-      const response = await conversationApi.chat(id, activeConvId, userMessage);
-      if (!response.ok) throw new Error('请求失败');
-
-      const reader = response.body?.getReader();
-      if (!reader) throw new Error('无法读取响应');
-
-      const decoder = new TextDecoder();
-      let buffer = '';
-      let fullContent = '';
-      let sources: SourceChunk[] = [];
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || '';
-
-        for (const line of lines) {
-          if (!line.trim() || !line.startsWith('data: ')) continue;
-          try {
-            const data = JSON.parse(line.slice(6));
-            if (data.type === 'token' && data.content) {
-              fullContent += data.content;
-              setStreamContent(fullContent);
-            } else if (data.type === 'source' && data.sources) {
-              sources = data.sources;
-              setStreamSources(sources);
-            } else if (data.type === 'error') {
-              throw new Error(data.error || '对话出错');
-            }
-          } catch (err) {
-            if (err instanceof SyntaxError) continue;
-            throw err;
-          }
-        }
+      const response = await conversationApi.chat(id, activeConvId, userMessage, controller.signal);
+      await consumeEvents(response, event => {
+        if (event.type === 'text') setStreamContent(prev => prev + event.content);
+        if (event.type === 'done') setStreamSources(event.sources || []);
+      });
+      const [history, list] = await Promise.all([
+        conversationApi.getMessages(id, activeConvId), conversationApi.list(id),
+      ]);
+      if (!controller.signal.aborted) {
+        setMessages(history.data);
+        setConversations(list.data);
       }
-
-      const assistantMsg: Message = {
-        id: crypto.randomUUID(),
-        conversation_id: activeConvId,
-        role: 'assistant',
-        content: fullContent,
-        sources,
-        created_at: new Date().toISOString(),
-      };
-      setMessages((prev) => [...prev, assistantMsg]);
-      setStreamContent('');
-      setStreamSources([]);
     } catch (err) {
-      addToast('error', err instanceof Error ? err.message : '发送失败');
+      if (!controller.signal.aborted) {
+        addToast('error', err instanceof Error ? err.message : '发送失败');
+        setInput(userMessage);
+        try {
+          const history = await conversationApi.getMessages(id, activeConvId);
+          if (!controller.signal.aborted) setMessages(history.data);
+        } catch { /* Keep visible messages if history is temporarily unavailable. */ }
+      }
     } finally {
-      setStreaming(false);
+      if (!controller.signal.aborted) {
+        setStreamContent('');
+        setStreamSources([]);
+        setStreaming(false);
+      }
+      if (requestRef.current === controller) requestRef.current = null;
     }
   };
 
@@ -360,10 +361,16 @@ export default function KnowledgeBaseDetailPage() {
   const handleBatchUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0 || !id) return;
+    if (files.length > 20) {
+      addToast('error', '每次最多上传 20 个文件，请分批选择');
+      e.target.value = '';
+      return;
+    }
     setBatchUploading(true);
     try {
-      await documentApi.batchUpload(id, Array.from(files));
-      addToast('success', `成功上传 ${files.length} 个文件，正在处理中...`);
+      const { data } = await documentApi.batchUpload(id, Array.from(files));
+      if (data.uploaded.length) addToast('success', `成功上传 ${data.uploaded.length} 个文件，正在处理中...`);
+      if (data.errors.length) addToast('error', data.errors.map(e => `${e.filename}: ${e.error}`).join('；'));
       const res = await documentApi.listByKB(id);
       setDocuments(res.data || []);
     } catch (err) {
@@ -520,7 +527,7 @@ export default function KnowledgeBaseDetailPage() {
               type="file"
               className="hidden"
               onChange={handleUpload}
-              accept=".pdf,.doc,.docx,.txt,.md,.csv,.xlsx,.xls,.ppt,.pptx"
+              accept=".pdf,.docx,.txt,.md,.csv,.xlsx,.json,.xml"
             />
             {uploading ? (
               <Loader2 className="w-10 h-10 text-primary-500 animate-spin mx-auto mb-3" />
@@ -531,7 +538,7 @@ export default function KnowledgeBaseDetailPage() {
               {uploading ? '上传中...' : '拖拽文件到此处，或点击上传'}
             </p>
             <p className="text-xs text-gray-400 dark:text-gray-500 mt-1">
-              支持 PDF、Word、TXT、Markdown、CSV、Excel 等格式
+              支持 PDF、DOCX、TXT、Markdown、CSV、JSON、XML；旧版 DOC 请先转为 DOCX
             </p>
           </div>
 
@@ -542,7 +549,7 @@ export default function KnowledgeBaseDetailPage() {
               className="hidden"
               onChange={handleBatchUpload}
               multiple
-              accept=".pdf,.doc,.docx,.txt,.md,.csv,.xlsx,.xls,.ppt,.pptx"
+              accept=".pdf,.docx,.txt,.md,.csv,.xlsx,.json,.xml"
             />
             <button
               onClick={() => batchFileInputRef.current?.click()}
@@ -556,6 +563,7 @@ export default function KnowledgeBaseDetailPage() {
               )}
               批量上传
             </button>
+            <span className="text-xs text-gray-500">每次最多 20 个文件</span>
             <button
               onClick={openChunkPreview}
               className="btn-ghost text-sm"
@@ -564,6 +572,10 @@ export default function KnowledgeBaseDetailPage() {
               知识块预览
             </button>
           </div>
+
+          <RetrievalPreview kbId={kb.id} documents={documents} />
+
+          <KnowledgeAccessTokens kbId={kb.id} />
 
           <div className="space-y-3">
             {documents.map((doc) => {
@@ -633,7 +645,7 @@ export default function KnowledgeBaseDetailPage() {
       {tab === 'chat' && (
         <div className="flex gap-4" style={{ height: 'calc(100vh - 280px)' }}>
           <div className="w-64 flex-shrink-0 card p-3 overflow-y-auto scrollbar-thin">
-            <button onClick={handleCreateConv} className="btn-primary w-full text-sm mb-3">
+            <button onClick={handleCreateConv} disabled={streaming} className="btn-primary w-full text-sm mb-3">
               <Plus className="w-4 h-4" />
               新对话
             </button>
@@ -641,7 +653,7 @@ export default function KnowledgeBaseDetailPage() {
               {conversations.map((conv) => (
                 <div
                   key={conv.id}
-                  onClick={() => setActiveConvId(conv.id)}
+                  onClick={() => { if (!streaming) setActiveConvId(conv.id); }}
                   className={`flex items-center justify-between p-2.5 rounded-2xl cursor-pointer transition-colors text-sm ${
                     activeConvId === conv.id
                       ? 'bg-primary-50 dark:bg-primary-900/30 text-primary-700 dark:text-primary-300'
@@ -666,6 +678,7 @@ export default function KnowledgeBaseDetailPage() {
           <div className="flex-1 card flex flex-col overflow-hidden">
             {activeConvId ? (
               <>
+                <BoundConnectionSelect key={activeConvId} scope="conversation" resourceId={activeConvId} disabled={streaming} onBusyChange={setConnectionBusy} />
                 <div
                   ref={messagesContainerRef}
                   className="flex-1 overflow-y-auto scrollbar-thin p-4 space-y-4"
@@ -705,8 +718,11 @@ export default function KnowledgeBaseDetailPage() {
                           {msg.sources && msg.sources.length > 0 && (
                             <div className="mt-3 pt-3 border-t border-gray-200 dark:border-gray-600">
                               <p className="text-xs font-medium text-gray-500 dark:text-gray-400 mb-2">
-                                引用来源：
+                                检索到的原文片段：
                               </p>
+                              <p className="text-[11px] text-gray-400 mb-2">检索命中不代表回答已核实，请比对原文。</p>
+                              {invalidCitationNumbers(msg.content, msg.sources.length).length > 0 && <p className="text-[11px] text-amber-700 dark:text-amber-300 mb-2">回答引用了未检索到的编号：{invalidCitationNumbers(msg.content, msg.sources.length).map(number => `[${number}]`).join('、')}。请以原文为准。</p>}
+                              {citationNumbers(msg.content).length === 0 && <p className="text-[11px] text-amber-700 dark:text-amber-300 mb-2">本回答未标注来源编号，请核对下方资料是否支持其中的说法。</p>}
                               <div className="space-y-1.5">
                                 {msg.sources.map((s, i) => (
                                   <div
@@ -717,11 +733,12 @@ export default function KnowledgeBaseDetailPage() {
                                       [{i + 1}]
                                     </span>{' '}
                                     <span className="text-gray-600 dark:text-gray-400">
-                                      {s.document_name}
+                                      {s.document_name}{sourceLocation(s)}
                                     </span>
-                                    <p className="text-gray-500 dark:text-gray-500 mt-0.5 line-clamp-2">
-                                      {s.content}
-                                    </p>
+                                    <details className="text-gray-500 dark:text-gray-400 mt-0.5">
+                                      <summary className="cursor-pointer line-clamp-2">{s.content}</summary>
+                                      <p className="mt-2 whitespace-pre-wrap break-words">{s.content}</p>
+                                    </details>
                                   </div>
                                 ))}
                               </div>
@@ -744,8 +761,11 @@ export default function KnowledgeBaseDetailPage() {
                         {streamSources.length > 0 && (
                           <div className="mt-3 pt-3 border-t border-gray-200 dark:border-gray-600">
                             <p className="text-xs font-medium text-gray-500 dark:text-gray-400 mb-2">
-                              引用来源：
+                              检索到的原文片段：
                             </p>
+                            <p className="text-[11px] text-gray-400 mb-2">检索命中不代表回答已核实，请比对原文。</p>
+                            {invalidCitationNumbers(streamContent, streamSources.length).length > 0 && <p className="text-[11px] text-amber-700 dark:text-amber-300 mb-2">回答引用了未检索到的编号：{invalidCitationNumbers(streamContent, streamSources.length).map(number => `[${number}]`).join('、')}。请以原文为准。</p>}
+                              {citationNumbers(streamContent).length === 0 && <p className="text-[11px] text-amber-700 dark:text-amber-300 mb-2">本回答未标注来源编号，请核对下方资料是否支持其中的说法。</p>}
                             <div className="space-y-1.5">
                               {streamSources.map((s, i) => (
                                 <div
@@ -787,7 +807,7 @@ export default function KnowledgeBaseDetailPage() {
                     />
                     <button
                       onClick={handleSend}
-                      disabled={!input.trim() || streaming}
+                      disabled={!input.trim() || streaming || connectionBusy}
                       className="btn-primary self-end p-2.5"
                     >
                       {streaming ? (
@@ -809,7 +829,7 @@ export default function KnowledgeBaseDetailPage() {
                   <p className="text-sm text-gray-500 dark:text-gray-400 mb-4">
                     选择或创建一个对话开始基于知识库的问答
                   </p>
-                  <button onClick={handleCreateConv} className="btn-primary">
+                  <button onClick={handleCreateConv} disabled={streaming} className="btn-primary">
                     <Plus className="w-4 h-4" />
                     开始新对话
                   </button>
